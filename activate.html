@@ -1,1 +1,182 @@
-6
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Aktivasi SoundSplit via Web (WebUSB)</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --panel: #ffffff; --text: #1a1d24; --muted: #5f6368;
+    --accent: #1a56db; --ok: #0a7a42; --err: #c62828; color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0f1115; --panel: #1a1d24; --text: #e8e8e8; --muted: #9aa0a6;
+            --accent: #6ea0ff; --ok: #3ddc84; --err: #ff6b6b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); display: flex; justify-content: center; padding: 20px 14px; }
+  main { width: 100%; max-width: 600px; background: var(--panel); border-radius: 16px; padding: 22px; }
+  h1 { font-size: 1.25rem; margin: 0 0 6px; }
+  p, li { line-height: 1.5; }
+  p.sub { color: var(--muted); margin: 0 0 14px; font-size: .92rem; }
+  ol { margin: 0 0 18px; padding-left: 20px; font-size: .92rem; }
+  button { width: 100%; min-height: 48px; border: 0; border-radius: 10px; background: var(--accent);
+           color: #fff; font-size: 1rem; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.secondary { background: transparent; color: var(--text); border: 1px solid var(--muted); margin-top: 8px; }
+  #status { margin: 14px 0 0; font-weight: 600; }
+  #log { margin-top: 12px; padding: 12px; border-radius: 10px; background: rgba(128,128,128,.1);
+         font: .82rem ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word;
+         max-height: 340px; overflow-y: auto; }
+  .ok { color: var(--ok); } .err { color: var(--err); } .info { color: var(--muted); }
+  .note { margin-top: 16px; font-size: .85rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Aktivasi SoundSplit via Web (WebUSB)</h1>
+  <p class="sub">Menjalankan server SoundSplit di HP target lewat kabel USB, tanpa perlu menginstal adb.</p>
+
+  <ol>
+    <li>Di HP target: pasang SoundSplit dan aktifkan <b>USB debugging</b>.</li>
+    <li>Buka halaman ini di <b>Chrome atau Edge</b> (di komputer, atau di HP lain lewat kabel OTG).</li>
+    <li>Sambungkan HP target dengan kabel data, lalu tekan tombol di bawah dan pilih perangkatnya.</li>
+    <li>Di HP target, ketuk <b>Izinkan</b> pada dialog debugging USB (centang <i>Selalu izinkan</i>).</li>
+  </ol>
+
+  <button id="btnRun" type="button">Hubungkan dan aktifkan</button>
+  <button id="btnClose" type="button" class="secondary" hidden>Putuskan koneksi</button>
+
+  <p id="status" role="status" aria-live="polite">Belum terhubung.</p>
+  <div id="log" aria-live="polite" aria-label="Log aktivasi"></div>
+
+  <p class="note">
+    Di komputer, jika muncul pesan gagal mengklaim antarmuka, jalankan <code>adb kill-server</code>
+    lalu coba lagi (server adb sedang memakai perangkat itu).
+  </p>
+</main>
+
+<script type="module">
+  // Library ADB-over-WebUSB (Tango / ya-webadb), diimpor sebagai ES module dari CDN. Tanpa build.
+  import { Adb, AdbDaemonTransport } from "https://esm.sh/@yume-chan/adb@2";
+  import { AdbDaemonWebUsbDeviceManager } from "https://esm.sh/@yume-chan/adb-daemon-webusb@2";
+  import { AdbWebCredentialStore } from "https://esm.sh/@yume-chan/adb-credential-web@2";
+
+  // Harus sama dengan applicationId aplikasi (app/build.gradle.kts).
+  const PKG = "id.soundsplit";
+  const SCRIPT = `/sdcard/Android/data/${PKG}/files/start.sh`;
+
+  const $ = (id) => document.getElementById(id);
+  const logEl = $("log"), statusEl = $("status"), btnRun = $("btnRun"), btnClose = $("btnClose");
+  let adb = null;
+
+  function log(msg, kind = "info") {
+    const d = document.createElement("div");
+    d.className = kind;
+    d.textContent = msg;
+    logEl.appendChild(d);
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  const setStatus = (t) => { statusEl.textContent = t; };
+  const toText = (v) => (typeof v === "string" ? v : v ? new TextDecoder().decode(v) : "");
+
+  // Jalankan perintah shell dan kembalikan output teksnya (menyesuaikan versi API library).
+  async function run(cmd) {
+    const sp = adb.subprocess;
+    if (sp.noneProtocol && typeof sp.noneProtocol.spawnWaitText === "function") {
+      return (await sp.noneProtocol.spawnWaitText(cmd)).replace(/\r\n/g, "\n");
+    }
+    if (typeof sp.spawnAndWait === "function") {
+      const r = await sp.spawnAndWait(cmd);
+      return (toText(r.stdout) + toText(r.stderr)).replace(/\r\n/g, "\n");
+    }
+    if (sp.shellProtocol && typeof sp.shellProtocol.spawnWait === "function") {
+      const r = await sp.shellProtocol.spawnWait(cmd);
+      return (toText(r.stdout) + toText(r.stderr)).replace(/\r\n/g, "\n");
+    }
+    throw new Error("API subprocess library tidak dikenali. Pin versi library di bagian import.");
+  }
+
+  // Langkah-langkah ini sama persis dengan aktivasi via OTG di aplikasi (Otg.kt).
+  async function activate() {
+    log("Terhubung: " + (adb.banner?.model ?? adb.banner?.product ?? "perangkat"), "ok");
+
+    log("Memeriksa aplikasi di HP target…");
+    const path = await run(`pm path ${PKG}`);
+    if (!path.includes("package:")) {
+      throw new Error("SoundSplit belum terpasang di HP target. Pasang APK yang sama di sana dulu.");
+    }
+
+    log("Memastikan skrip aktivasi ada (jika belum, aplikasi dibuka sekali)…");
+    const ensure = [
+      `if [ ! -f ${SCRIPT} ]; then`,
+      `  am start -n ${PKG}/.MainActivity >/dev/null 2>&1`,
+      `  i=0`,
+      `  while [ ! -f ${SCRIPT} ] && [ $i -lt 12 ]; do sleep 1; i=$((i+1)); done`,
+      `fi`,
+      `if [ -f ${SCRIPT} ]; then echo SCRIPT_OK; else echo SCRIPT_MISSING; fi`,
+    ].join("\n");
+    if (!(await run(ensure)).includes("SCRIPT_OK")) {
+      throw new Error("Skrip aktivasi belum dibuat di HP target. Buka SoundSplit di HP target sekali, lalu coba lagi.");
+    }
+
+    log("Menjalankan server di HP target…");
+    const out = (await run(`sh ${SCRIPT}`)).trim();
+    if (out) log(out);
+
+    await run(`sleep 2; am start -n ${PKG}/.MainActivity >/dev/null 2>&1; echo done`);
+    log("Selesai. Server dijalankan dan aplikasi di HP target dibuka. Jika belum tersambung sendiri, pilih mode " +
+        "\"Perintah ADB shell\" di aplikasi lalu tekan Hubungkan.", "ok");
+  }
+
+  btnRun.addEventListener("click", async () => {
+    logEl.textContent = "";
+    btnRun.disabled = true;
+    try {
+      if (!("usb" in navigator)) throw new Error("Browser ini tidak mendukung WebUSB. Pakai Chrome atau Edge.");
+      if (!window.isSecureContext) throw new Error("WebUSB hanya jalan lewat HTTPS. Buka halaman ini dari GitHub Pages.");
+
+      const manager = AdbDaemonWebUsbDeviceManager.BROWSER;
+      if (!manager) throw new Error("WebUSB tidak tersedia di browser ini.");
+
+      setStatus("Memilih perangkat…");
+      const device = await manager.requestDevice();
+      if (!device) throw new Error("Tidak ada perangkat dipilih.");
+
+      setStatus("Menyambung…");
+      log("Menyambung ke " + device.name + "…");
+      const connection = await device.connect();
+
+      // Kunci RSA disimpan di IndexedDB browser ini: setelah sekali "Selalu izinkan", tidak perlu approve lagi.
+      const credentialStore = new AdbWebCredentialStore("SoundSplit");
+      log("Autentikasi ADB. Lihat HP target: ketuk Izinkan jika dialog muncul…");
+      const transport = await AdbDaemonTransport.authenticate({
+        serial: device.serial,
+        connection,
+        credentialStore,
+      });
+      adb = new Adb(transport);
+      btnClose.hidden = false;
+      setStatus("Terhubung: " + device.name);
+
+      await activate();
+      setStatus("Selesai.");
+    } catch (e) {
+      log("Gagal: " + (e && e.message ? e.message : String(e)), "err");
+      setStatus("Gagal.");
+    } finally {
+      btnRun.disabled = false;
+    }
+  });
+
+  btnClose.addEventListener("click", async () => {
+    try { if (adb) await adb.close(); } catch (_) {}
+    adb = null;
+    btnClose.hidden = true;
+    setStatus("Belum terhubung.");
+    log("Koneksi diputus.");
+  });
+</script>
+</body>
+</html>
